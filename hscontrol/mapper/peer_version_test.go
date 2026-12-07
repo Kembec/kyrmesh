@@ -21,6 +21,7 @@ func TestPeerVersionNewestThenRemembered(t *testing.T) {
 	nc := newMultiChannelNodeConn(id, nil)
 	oldCh := make(chan *tailcfg.MapResponse, 1)
 	newCh := make(chan *tailcfg.MapResponse, 1)
+
 	nc.addConnection(&connectionEntry{id: "old", c: oldCh, version: 148})
 	nc.addConnection(&connectionEntry{id: "new", c: newCh, version: 152})
 	b.nodes.Store(id, nc)
