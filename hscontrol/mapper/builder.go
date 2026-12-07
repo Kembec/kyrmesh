@@ -273,12 +273,17 @@ func (b *MapResponseBuilder) buildTailPeers(peers views.Slice[types.NodeView]) (
 		// in the viewer's netmap. The CapMap merge into tn.CapMap is
 		// overwritten by the PeerCapMap call below; only the address
 		// filtering side-effect inside TailNode survives.
-		// Cap is the peer's own version when it is connected; the viewer's
-		// only as a fallback (see Batcher.PeerVersion).
+		// Cap is the peer's own version (see Batcher.PeerVersion). Both an
+		// older peer announced as newer and a newer one announced as older
+		// never complete the WireGuard handshake (measured 2026-12-07), so a
+		// peer not seen since the server started is described with the
+		// viewer's version and the guess is checked when it connects.
 		peerCapVer := b.capVer
 		if b.mapper.batcher != nil {
 			if v := b.mapper.batcher.PeerVersion(peer.ID()); v > 0 {
 				peerCapVer = v
+			} else {
+				b.mapper.batcher.noteGuess(peer.ID(), b.capVer)
 			}
 		}
 
