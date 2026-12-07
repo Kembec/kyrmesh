@@ -347,8 +347,9 @@ func (b *Batcher) AddNode(
 
 	knownVersion := true
 	if b.versions != nil {
+		// Stored only once the initial map is delivered: a failed attempt
+		// that stored it would hide the change from the next reconnect.
 		prevVersion, knownVersion = b.versions.Load(id)
-		b.versions.Store(id, version)
 	}
 
 	// Generate connection ID
@@ -482,6 +483,10 @@ func (b *Batcher) AddNode(
 	// Peers hold this node with the version it had, or with a guess when it
 	// had not connected since the server started; the online patch carries
 	// no Cap, so a wrong one is corrected with the full node.
+	if b.versions != nil {
+		b.versions.Store(id, version)
+	}
+
 	guessed, wasGuessed := tailcfg.CapabilityVersion(0), false
 	if b.guesses != nil {
 		guessed, wasGuessed = b.guesses.LoadAndDelete(id)
@@ -764,6 +769,14 @@ func (b *Batcher) addToBatch(changes ...change.Change) {
 	// See: https://github.com/juanfont/headscale/issues/2924
 	for _, ch := range changes {
 		for _, removedID := range ch.DeletedNodes {
+			if b.versions != nil {
+				b.versions.Delete(removedID)
+			}
+
+			if b.guesses != nil {
+				b.guesses.Delete(removedID)
+			}
+
 			if nc, existed := b.nodes.LoadAndDelete(removedID); existed {
 				b.totalNodes.Add(-1)
 

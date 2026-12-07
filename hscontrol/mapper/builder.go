@@ -284,6 +284,11 @@ func (b *MapResponseBuilder) buildTailPeers(peers views.Slice[types.NodeView]) (
 				peerCapVer = v
 			} else {
 				b.mapper.batcher.noteGuess(peer.ID(), b.capVer)
+				// The peer may have connected between the two reads; its
+				// own version wins over the guess just noted.
+				if v := b.mapper.batcher.PeerVersion(peer.ID()); v > 0 {
+					peerCapVer = v
+				}
 			}
 		}
 
