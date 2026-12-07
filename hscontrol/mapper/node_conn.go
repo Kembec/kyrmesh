@@ -495,20 +495,6 @@ func (mc *multiChannelNodeConn) version() tailcfg.CapabilityVersion {
 	return mc.connections[0].version
 }
 
-// latestVersion is the capability version of the newest connection: after an
-// upgrade the old session can outlive the new one for a while, and the oldest
-// connection would keep announcing the version the node no longer runs.
-func (mc *multiChannelNodeConn) latestVersion() tailcfg.CapabilityVersion {
-	mc.mutex.RLock()
-	defer mc.mutex.RUnlock()
-
-	if len(mc.connections) == 0 {
-		return 0
-	}
-
-	return mc.connections[len(mc.connections)-1].version
-}
-
 // updateSentPeers updates the tracked peer state based on a sent [tailcfg.MapResponse].
 // This must be called after successfully sending a response to keep track of
 // what the client knows about, enabling accurate diffs for future updates.

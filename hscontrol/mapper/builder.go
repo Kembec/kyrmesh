@@ -3,7 +3,6 @@ package mapper
 import (
 	"errors"
 	"fmt"
-	"github.com/juanfont/headscale/hscontrol/capver"
 	"net/netip"
 	"slices"
 	"sort"
@@ -274,13 +273,10 @@ func (b *MapResponseBuilder) buildTailPeers(peers views.Slice[types.NodeView]) (
 		// in the viewer's netmap. The CapMap merge into tn.CapMap is
 		// overwritten by the PeerCapMap call below; only the address
 		// filtering side-effect inside TailNode survives.
-		// Cap is the peer's own version (see Batcher.PeerVersion). A peer not
-		// seen since the server started gets the oldest supported version,
-		// never the viewer's: an older peer announced as newer never
-		// completes the handshake, a newer one announced as older still does.
+		// Cap is the peer's own version when it is connected; the viewer's
+		// only as a fallback (see Batcher.PeerVersion).
 		peerCapVer := b.capVer
 		if b.mapper.batcher != nil {
-			peerCapVer = min(b.capVer, capver.MinSupportedCapabilityVersion)
 			if v := b.mapper.batcher.PeerVersion(peer.ID()); v > 0 {
 				peerCapVer = v
 			}
