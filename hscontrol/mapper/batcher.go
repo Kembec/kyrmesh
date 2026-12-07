@@ -55,6 +55,8 @@ func NewBatcher(batchTime time.Duration, workers int, mapper *mapper) *Batcher {
 		workCh: make(chan work, workers*200),
 		done:   make(chan struct{}),
 		nodes:  xsync.NewMap[types.NodeID, *multiChannelNodeConn](),
+
+		versions: xsync.NewMap[types.NodeID, tailcfg.CapabilityVersion](),
 	}
 }
 
@@ -78,18 +80,25 @@ type nodeConnection interface {
 	updateSentPeers(resp *tailcfg.MapResponse)
 }
 
-// PeerVersion is the capability version the node announced in its live
-// MapRequest, or 0 when it has no connection. A peer must be described to
-// others with its own version: describing every peer with the viewer's made
-// 1.106 clients treat 1.104 and 1.102 peers as 1.106, and the WireGuard
-// handshake between them never completed (measured 2026-12-07).
+// PeerVersion is the capability version the node announced in its newest
+// live MapRequest, else the last one it announced, else 0. A peer must be
+// described to others with its own version: describing every peer with the
+// viewer's made 1.106 clients treat 1.104 and 1.102 peers as 1.106, and the
+// WireGuard handshake between them never completed (measured 2026-12-07).
 func (b *Batcher) PeerVersion(id types.NodeID) tailcfg.CapabilityVersion {
-	nc, ok := b.nodes.Load(id)
-	if !ok || nc == nil {
+	if nc, ok := b.nodes.Load(id); ok && nc != nil {
+		if v := nc.latestVersion(); v > 0 {
+			return v
+		}
+	}
+
+	if b.versions == nil {
 		return 0
 	}
 
-	return nc.version()
+	v, _ := b.versions.Load(id)
+
+	return v
 }
 
 // generateMapResponse generates the [tailcfg.MapResponse] values to send, in
@@ -271,6 +280,10 @@ type Batcher struct {
 
 	nodes *xsync.Map[types.NodeID, *multiChannelNodeConn]
 
+	// versions keeps the last capability version each node announced, so a
+	// peer is described with its own version even between its connections.
+	versions *xsync.Map[types.NodeID, tailcfg.CapabilityVersion]
+
 	// Work queue channel
 	workCh   chan work
 	done     chan struct{}
@@ -301,6 +314,17 @@ func (b *Batcher) AddNode(
 ) error {
 	addNodeStart := time.Now()
 	nlog := log.With().Uint64(zf.NodeID, id.Uint64()).Logger()
+
+	// A peer that others were told about before this connection was
+	// described with a version that may not be its own; when it changes,
+	// peers get the full node again (the online patch carries no Cap).
+	var prevVersion tailcfg.CapabilityVersion
+
+	knownVersion := true
+	if b.versions != nil {
+		prevVersion, knownVersion = b.versions.Load(id)
+		b.versions.Store(id, version)
+	}
 
 	// Generate connection ID
 	connID := generateConnectionID()
@@ -429,6 +453,10 @@ func (b *Batcher) AddNode(
 
 	// Mark the node as connected now that the initial map was sent.
 	nodeConn.markConnected()
+
+	if knownVersion && prevVersion != version {
+		b.AddWork(change.NodeAdded(id))
+	}
 
 	// Node will automatically receive updates through the normal flow
 	// The initial full map already contains all current state
