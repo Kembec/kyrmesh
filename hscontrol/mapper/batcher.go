@@ -78,6 +78,20 @@ type nodeConnection interface {
 	updateSentPeers(resp *tailcfg.MapResponse)
 }
 
+// PeerVersion is the capability version the node announced in its live
+// MapRequest, or 0 when it has no connection. A peer must be described to
+// others with its own version: describing every peer with the viewer's made
+// 1.106 clients treat 1.104 and 1.102 peers as 1.106, and the WireGuard
+// handshake between them never completed (measured 2026-12-07).
+func (b *Batcher) PeerVersion(id types.NodeID) tailcfg.CapabilityVersion {
+	nc, ok := b.nodes.Load(id)
+	if !ok || nc == nil {
+		return 0
+	}
+
+	return nc.version()
+}
+
 // generateMapResponse generates the [tailcfg.MapResponse] values to send, in
 // order, for the given [types.NodeID] based on the provided [change.Change].
 func generateMapResponse(
