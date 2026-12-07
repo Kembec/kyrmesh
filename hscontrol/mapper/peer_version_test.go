@@ -173,16 +173,48 @@ func TestRemoveNewestSessionRefreshesPeers(t *testing.T) {
 
 	assert.Equal(t, tailcfg.CapabilityVersion(152), nc.latestVersion())
 
+	// send() drops a failed connection before RemoveNode runs: the version
+	// that left must come from what was announced, not from the connections.
+	require.True(t, nc.removeConnectionByChannel(newCh))
 	assert.True(t, b.RemoveNode(a, newCh))
 	assert.True(t, nodeAddedPending(peerConn, a), "peers hold 152, the node runs 148")
 	assert.Equal(t, tailcfg.CapabilityVersion(148), b.PeerVersion(a))
 
-	// The older session leaving while the newest stays changes nothing.
+	// An older session leaving while the newest stays changes nothing.
 	peerConn.pendingMu.Lock()
 	peerConn.pending = nil
 	peerConn.pendingMu.Unlock()
 
-	nc.addConnection(&connectionEntry{id: "new2", c: newCh, version: 148})
+	nc.addConnection(&connectionEntry{id: "newer", c: newCh, version: 160})
+	b.versions.Store(a, 160)
 	assert.True(t, b.RemoveNode(a, oldCh))
 	assert.False(t, nodeAddedPending(peerConn, a))
+}
+
+// A failed initial map must not hide the version change: peers still hold the
+// old one, so the reconnect with the new one has to refresh them.
+func TestFailedInitialMapKeepsVersionChange(t *testing.T) {
+	testData, cleanup := setupBatcherWithTestData(t, NewBatcherAndMapper, 1, 2, normalBufferSize)
+	t.Cleanup(cleanup)
+
+	b := NewBatcher(time.Hour, 1, testData.Batcher.mapper)
+	b.mapper.batcher = b
+	b.Start()
+	t.Cleanup(b.Close)
+
+	a, peer := testData.Nodes[0].n.ID, testData.Nodes[1].n.ID
+
+	peerConn := newMultiChannelNodeConn(peer, b.mapper)
+	b.nodes.Store(peer, peerConn)
+	b.versions.Store(a, 152)
+
+	// Nobody reads this channel: the initial map send times out.
+	require.Error(t, b.AddNode(a, make(chan *tailcfg.MapResponse), 148, nil))
+
+	stored, _ := b.versions.Load(a)
+	require.Equal(t, tailcfg.CapabilityVersion(152), stored, "a failed attempt must not store its version")
+	require.False(t, nodeAddedPending(peerConn, a))
+
+	require.NoError(t, b.AddNode(a, make(chan *tailcfg.MapResponse, normalBufferSize), 148, nil))
+	assert.True(t, nodeAddedPending(peerConn, a), "peers hold 152, the node now runs 148")
 }

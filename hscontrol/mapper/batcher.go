@@ -540,7 +540,6 @@ func (b *Batcher) RemoveNode(id types.NodeID, c chan<- *tailcfg.MapResponse) boo
 	}
 
 	// Remove specific connection
-	prevLatest := nodeConn.latestVersion()
 	removed := nodeConn.removeConnectionByChannel(c)
 	if !removed {
 		nlog.Debug().Caller().Msg("removeNode: channel not found, connection already removed or invalid")
@@ -552,9 +551,17 @@ func (b *Batcher) RemoveNode(id types.NodeID, c chan<- *tailcfg.MapResponse) boo
 			Int("active.connections", nodeConn.getActiveConnectionCount()).
 			Msg("node connection removed but keeping online, other connections remain")
 
-		// Peers hold the node with its newest session's version; when that
-		// session was the one that left, the older one is what runs now.
-		if latest := nodeConn.latestVersion(); latest != prevLatest && latest > 0 {
+		// Peers hold the node with the last version it announced, not with
+		// what the connections left say: send() drops a failed connection
+		// before this call, so the version that left is only in versions.
+		latest := nodeConn.latestVersion()
+		announced := tailcfg.CapabilityVersion(0)
+
+		if b.versions != nil {
+			announced, _ = b.versions.Load(id)
+		}
+
+		if latest > 0 && latest != announced {
 			if b.versions != nil {
 				b.versions.Store(id, latest)
 			}
