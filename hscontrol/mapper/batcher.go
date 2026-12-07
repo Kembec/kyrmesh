@@ -74,6 +74,7 @@ func NewBatcherAndMapper(cfg *types.Config, state *state.State) *Batcher {
 type nodeConnection interface {
 	nodeID() types.NodeID
 	version() tailcfg.CapabilityVersion
+	latestVersion() tailcfg.CapabilityVersion
 	send(data *tailcfg.MapResponse) error
 	// computePeerDiff returns peers that were previously sent but are no longer in the current list.
 	computePeerDiff(currentPeers []tailcfg.NodeID) (removed []tailcfg.NodeID)
@@ -85,20 +86,37 @@ type nodeConnection interface {
 // their own: whatever it runs, someone was told wrong.
 const mixedGuess tailcfg.CapabilityVersion = -1
 
-// noteGuess records that a viewer described the peer with version v because
-// the peer's own was not known yet.
-func (b *Batcher) noteGuess(id types.NodeID, v tailcfg.CapabilityVersion) {
+// peerVersionFor is the version a viewer of viewerVersion describes the peer
+// with. When the peer's own is not known it returns the viewer's and notes the
+// guess, in one step on the guess entry: AddNode stores the version and then
+// takes the guess under the same entry, so a guess is either seen by it or
+// made after the version was visible, never lost in between.
+func (b *Batcher) peerVersionFor(id types.NodeID, viewerVersion tailcfg.CapabilityVersion) tailcfg.CapabilityVersion {
 	if b.guesses == nil {
-		return
+		if v := b.PeerVersion(id); v > 0 {
+			return v
+		}
+
+		return viewerVersion
 	}
 
+	described := viewerVersion
+
 	b.guesses.Compute(id, func(old tailcfg.CapabilityVersion, loaded bool) (tailcfg.CapabilityVersion, xsync.ComputeOp) {
-		if loaded && old != v {
+		if v := b.PeerVersion(id); v > 0 {
+			described = v
+
+			return old, xsync.CancelOp
+		}
+
+		if loaded && old != viewerVersion {
 			return mixedGuess, xsync.UpdateOp
 		}
 
-		return v, xsync.UpdateOp
+		return viewerVersion, xsync.UpdateOp
 	})
+
+	return described
 }
 
 // PeerVersion is the capability version the node announced in its newest
@@ -130,7 +148,9 @@ func generateMapResponse(
 	r change.Change,
 ) ([]*tailcfg.MapResponse, error) {
 	nodeID := nc.nodeID()
-	version := nc.version()
+	// The newest session is what the node runs, and what its peers are
+	// told (see Batcher.PeerVersion): both must name the same version.
+	version := nc.latestVersion()
 
 	if r.IsEmpty() {
 		return nil, nil
@@ -520,6 +540,7 @@ func (b *Batcher) RemoveNode(id types.NodeID, c chan<- *tailcfg.MapResponse) boo
 	}
 
 	// Remove specific connection
+	prevLatest := nodeConn.latestVersion()
 	removed := nodeConn.removeConnectionByChannel(c)
 	if !removed {
 		nlog.Debug().Caller().Msg("removeNode: channel not found, connection already removed or invalid")
@@ -530,6 +551,16 @@ func (b *Batcher) RemoveNode(id types.NodeID, c chan<- *tailcfg.MapResponse) boo
 		nlog.Debug().Caller().
 			Int("active.connections", nodeConn.getActiveConnectionCount()).
 			Msg("node connection removed but keeping online, other connections remain")
+
+		// Peers hold the node with its newest session's version; when that
+		// session was the one that left, the older one is what runs now.
+		if latest := nodeConn.latestVersion(); latest != prevLatest && latest > 0 {
+			if b.versions != nil {
+				b.versions.Store(id, latest)
+			}
+
+			b.AddWork(change.NodeAdded(id))
+		}
 
 		return true // Node still has active connections
 	}
