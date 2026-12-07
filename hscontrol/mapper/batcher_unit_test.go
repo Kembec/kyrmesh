@@ -59,6 +59,7 @@ func (m *mockNodeConnection) withSendError(err error) *mockNodeConnection {
 
 func (m *mockNodeConnection) nodeID() types.NodeID               { return m.id }
 func (m *mockNodeConnection) version() tailcfg.CapabilityVersion { return m.ver }
+func (m *mockNodeConnection) latestVersion() tailcfg.CapabilityVersion { return m.ver }
 
 func (m *mockNodeConnection) send(data *tailcfg.MapResponse) error {
 	if m.sendFn != nil {
