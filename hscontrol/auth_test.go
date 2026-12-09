@@ -3179,6 +3179,7 @@ func createTestApp(t *testing.T, options ...func(*types.Config)) *Headscale {
 		if app.mapBatcher != nil {
 			app.mapBatcher.Close()
 		}
+
 		app.invites.Close() // a synctest bubble fails if its sweepers outlive it
 	})
 
