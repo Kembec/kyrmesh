@@ -1,8 +1,9 @@
-# Rejects a change whose added lines contain a name that must stay out of
-# this public tree. The names live only in the PRIVATE_BOUNDARY_PATTERNS
-# secret (one per line, matched case-insensitively as fixed strings); the
-# log names the file and the entry number, never the text. Without the
-# secret, or with an unreadable diff, the check fails closed.
+# Rejects a change whose added lines or file paths contain a name that must
+# stay out of this public tree. The names live only in the
+# PRIVATE_BOUNDARY_PATTERNS secret (one per line, matched case-insensitively
+# as fixed strings); the log names the file and the entry number, never the
+# text. Without the secret, or with a diff that is unreadable or misses a
+# file the API reports, the check fails closed. Binary content is not read.
 #
 # pull_request_target runs this file as it is on the base branch, so a pull
 # request cannot change the check. The pull request's diff is read through
@@ -12,6 +13,7 @@ name: Private boundary
 on:
   pull_request_target:
     branches: [kyrmesh]
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [kyrmesh]
 
@@ -24,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Added lines carry no private name
+      - name: Added lines and paths carry no private name
         env:
           GH_TOKEN: ${{ github.token }}
           PATTERNS: ${{ secrets.PRIVATE_BOUNDARY_PATTERNS }}
@@ -37,18 +39,32 @@ jobs:
           [[ -n "$PATTERNS" ]] || { echo "FAIL  PRIVATE_BOUNDARY_PATTERNS is not set"; exit 1; }
           accept='Accept: application/vnd.github.diff'
           if [[ -n "$PR" ]]; then
-            gh api -H "$accept" "repos/$REPO/pulls/$PR" > diff.txt
+            url="repos/$REPO/pulls/$PR"
+            expected="$(gh api "$url" --jq .changed_files)"
           elif [[ "$BEFORE" =~ ^0+$ ]]; then
             echo "FAIL  push without a previous commit to compare"; exit 1
           else
-            gh api -H "$accept" "repos/$REPO/compare/$BEFORE...$AFTER" > diff.txt
+            url="repos/$REPO/compare/$BEFORE...$AFTER"
+            expected="$(gh api "$url" --jq '.files | length')"
+            # The compare API lists at most 300 files: past that, nothing proves the diff is whole.
+            (( expected < 300 )) || { echo "FAIL  $expected+ files: too large to verify, split the push"; exit 1; }
           fi
-          # file<TAB>added line, for every line the change adds.
-          awk '/^\+\+\+ b\// {f=substr($0,7); next} /^\+\+\+ / {f=""; next} /^\+/ && f!="" {print f "\t" substr($0,2)}' diff.txt > added.txt
-          echo "$(wc -l < added.txt | tr -d ' ') added line(s)"
+          gh api -H "$accept" "$url" > diff.txt
+          got="$(grep -c '^diff --git ' diff.txt || true)"
+          [[ "$got" == "$expected" ]] || { echo "FAIL  the diff holds $got file(s), the API reports $expected"; exit 1; }
+          # file<TAB>text: each file's paths, rename and copy targets, and every
+          # line its hunks add. Header lines before the first @@ are never content.
+          awk '
+            /^diff --git / { h = 0; f = substr($0, 12); print f "\t" f; next }
+            !h && /^(rename|copy) to |^Binary files / { print f "\t" $0; next }
+            /^@@ / { h = 1; next }
+            h && /^\+/ { print f "\t" substr($0, 2) }
+          ' diff.txt > added.txt
+          echo "$got file(s), $(wc -l < added.txt | tr -d ' ') line(s) to check"
           n=0; hits=0
           while IFS= read -r p; do
             p="${p%$'\r'}"
+            p="${p#"${p%%[![:space:]]*}"}"; p="${p%"${p##*[![:space:]]}"}"
             [[ -z "$p" || "$p" == \#* ]] && continue
             n=$((n+1))
             files="$(P="$p" awk -F'\t' 'index(tolower($2), tolower(ENVIRON["P"])) {print $1}' added.txt | sort -u | tr '\n' ' ')"
@@ -56,4 +72,4 @@ jobs:
           done <<< "$PATTERNS"
           (( n > 0 )) || { echo "FAIL  the secret holds no entry"; exit 1; }
           (( hits == 0 )) || exit 1
-          echo "PASS  no private name in the added lines ($n entries)"
+          echo "PASS  no private name in the added lines or paths ($n entries)"
