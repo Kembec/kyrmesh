@@ -1,0 +1,59 @@
+# Rejects a change whose added lines contain a name that must stay out of
+# this public tree. The names live only in the PRIVATE_BOUNDARY_PATTERNS
+# secret (one per line, matched case-insensitively as fixed strings); the
+# log names the file and the entry number, never the text. Without the
+# secret, or with an unreadable diff, the check fails closed.
+#
+# pull_request_target runs this file as it is on the base branch, so a pull
+# request cannot change the check. The pull request's diff is read through
+# the API as data: its code is never checked out or run.
+name: Private boundary
+
+on:
+  pull_request_target:
+    branches: [kyrmesh]
+  push:
+    branches: [kyrmesh]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  boundary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Added lines carry no private name
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATTERNS: ${{ secrets.PRIVATE_BOUNDARY_PATTERNS }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ -n "$PATTERNS" ]] || { echo "FAIL  PRIVATE_BOUNDARY_PATTERNS is not set"; exit 1; }
+          accept='Accept: application/vnd.github.diff'
+          if [[ -n "$PR" ]]; then
+            gh api -H "$accept" "repos/$REPO/pulls/$PR" > diff.txt
+          elif [[ "$BEFORE" =~ ^0+$ ]]; then
+            echo "FAIL  push without a previous commit to compare"; exit 1
+          else
+            gh api -H "$accept" "repos/$REPO/compare/$BEFORE...$AFTER" > diff.txt
+          fi
+          # file<TAB>added line, for every line the change adds.
+          awk '/^\+\+\+ b\// {f=substr($0,7); next} /^\+\+\+ / {f=""; next} /^\+/ && f!="" {print f "\t" substr($0,2)}' diff.txt > added.txt
+          echo "$(wc -l < added.txt | tr -d ' ') added line(s)"
+          n=0; hits=0
+          while IFS= read -r p; do
+            p="${p%$'\r'}"
+            [[ -z "$p" || "$p" == \#* ]] && continue
+            n=$((n+1))
+            files="$(P="$p" awk -F'\t' 'index(tolower($2), tolower(ENVIRON["P"])) {print $1}' added.txt | sort -u | tr '\n' ' ')"
+            [[ -z "$files" ]] || { echo "FAIL  entry #$n in: $files"; hits=1; }
+          done <<< "$PATTERNS"
+          (( n > 0 )) || { echo "FAIL  the secret holds no entry"; exit 1; }
+          (( hits == 0 )) || exit 1
+          echo "PASS  no private name in the added lines ($n entries)"
