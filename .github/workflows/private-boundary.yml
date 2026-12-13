@@ -38,9 +38,13 @@ jobs:
           set -euo pipefail
           [[ -n "$PATTERNS" ]] || { echo "FAIL  PRIVATE_BOUNDARY_PATTERNS is not set"; exit 1; }
           accept='Accept: application/vnd.github.diff'
+          # Paths that exist after the change (a removed file, or the old name of a
+          # renamed one, is the name leaving the tree): from the API, unquoted UTF-8.
+          keep='.[] | select(.status != "removed") | .filename'
           if [[ -n "$PR" ]]; then
             url="repos/$REPO/pulls/$PR"
             expected="$(gh api "$url" --jq .changed_files)"
+            gh api --paginate "$url/files" --jq "$keep" > paths.txt
           elif [[ "$BEFORE" =~ ^0+$ ]]; then
             echo "FAIL  push without a previous commit to compare"; exit 1
           else
@@ -48,28 +52,36 @@ jobs:
             expected="$(gh api "$url" --jq '.files | length')"
             # The compare API lists at most 300 files: past that, nothing proves the diff is whole.
             (( expected < 300 )) || { echo "FAIL  $expected+ files: too large to verify, split the push"; exit 1; }
+            gh api "$url" --jq ".files | $keep" > paths.txt
           fi
           gh api -H "$accept" "$url" > diff.txt
           got="$(grep -c '^diff --git ' diff.txt || true)"
           [[ "$got" == "$expected" ]] || { echo "FAIL  the diff holds $got file(s), the API reports $expected"; exit 1; }
-          # file<TAB>text: each file's paths, rename and copy targets, and every
-          # line its hunks add. Header lines before the first @@ are never content.
-          awk '
-            /^diff --git / { h = 0; f = substr($0, 12); print f "\t" f; next }
-            !h && /^(rename|copy) to |^Binary files / { print f "\t" $0; next }
-            /^@@ / { h = 1; next }
-            h && /^\+/ { print f "\t" substr($0, 2) }
-          ' diff.txt > added.txt
-          echo "$got file(s), $(wc -l < added.txt | tr -d ' ') line(s) to check"
-          n=0; hits=0
-          while IFS= read -r p; do
-            p="${p%$'\r'}"
-            p="${p#"${p%%[![:space:]]*}"}"; p="${p%"${p##*[![:space:]]}"}"
-            [[ -z "$p" || "$p" == \#* ]] && continue
-            n=$((n+1))
-            files="$(P="$p" awk -F'\t' 'index(tolower($2), tolower(ENVIRON["P"])) {print $1}' added.txt | sort -u | tr '\n' ' ')"
-            [[ -z "$files" ]] || { echo "FAIL  entry #$n in: $files"; hits=1; }
-          done <<< "$PATTERNS"
-          (( n > 0 )) || { echo "FAIL  the secret holds no entry"; exit 1; }
-          (( hits == 0 )) || exit 1
-          echo "PASS  no private name in the added lines or paths ($n entries)"
+          python3 - <<'PY'
+          import os, sys
+          entries = [l.strip().casefold() for l in os.environ["PATTERNS"].splitlines()]
+          entries = [e for e in entries if e and not e.startswith("#")]
+          if not entries:
+              sys.exit("FAIL  the secret holds no entry")
+          read = lambda name: open(name, encoding="utf-8", errors="replace").read().splitlines()
+          texts = [(p, p) for p in read("paths.txt")]
+          # Every line a hunk adds. Before a file's first @@ a line is header, never content.
+          label, in_hunk = "", False
+          for line in read("diff.txt"):
+              if line.startswith("diff --git "):
+                  label, in_hunk = line[11:], False
+              elif line.startswith("@@ "):
+                  in_hunk = True
+              elif in_hunk and line.startswith("+"):
+                  texts.append((label, line[1:]))
+          print(f"{len(texts)} path(s) and added line(s) to check")
+          failed = False
+          for n, entry in enumerate(entries, 1):
+              where = sorted({label for label, text in texts if entry in text.casefold()})
+              if where:
+                  print(f"FAIL  entry #{n} in: {' | '.join(where)}")
+                  failed = True
+          if failed:
+              sys.exit(1)
+          print(f"PASS  no private name in the added lines or paths ({len(entries)} entries)")
+          PY
