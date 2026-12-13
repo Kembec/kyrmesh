@@ -1,13 +1,13 @@
-# Rejects a change whose added lines or file paths contain a name that must
-# stay out of this public tree. The names live only in the
-# PRIVATE_BOUNDARY_PATTERNS secret (one per line, matched case-insensitively
-# as fixed strings); the log names the file and the entry number, never the
-# text. Without the secret, or with a diff that is unreadable or misses a
-# file the API reports, the check fails closed. Binary content is not read.
+# Rejects a change whose added lines, resulting paths or binary files contain
+# a name that must stay out of this public tree. The names live only in the
+# PRIVATE_BOUNDARY_PATTERNS secret (one per line, matched as fixed strings
+# after NFKC, zero-width removal and casefold); the log names the file and
+# the entry number, never the text. It fails closed: no secret, a moved pull
+# request head, a file list the API cannot give whole, or any API error.
 #
 # pull_request_target runs this file as it is on the base branch, so a pull
-# request cannot change the check. The pull request's diff is read through
-# the API as data: its code is never checked out or run.
+# request cannot change the check. The change is read through the API as
+# data, at the exact head commit: its code is never checked out or run.
 name: Private boundary
 
 on:
@@ -24,64 +24,92 @@ permissions:
 jobs:
   boundary:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - name: Added lines and paths carry no private name
+      - name: Added lines, paths and binaries carry no private name
         env:
           GH_TOKEN: ${{ github.token }}
           PATTERNS: ${{ secrets.PRIVATE_BOUNDARY_PATTERNS }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
+          API: ${{ github.api_url }}
         run: |
-          set -euo pipefail
-          [[ -n "$PATTERNS" ]] || { echo "FAIL  PRIVATE_BOUNDARY_PATTERNS is not set"; exit 1; }
-          accept='Accept: application/vnd.github.diff'
-          # Paths that exist after the change (a removed file, or the old name of a
-          # renamed one, is the name leaving the tree): from the API, unquoted UTF-8.
-          keep='.[] | select(.status != "removed") | .filename'
-          if [[ -n "$PR" ]]; then
-            url="repos/$REPO/pulls/$PR"
-            expected="$(gh api "$url" --jq .changed_files)"
-            gh api --paginate "$url/files" --jq "$keep" > paths.txt
-          elif [[ "$BEFORE" =~ ^0+$ ]]; then
-            echo "FAIL  push without a previous commit to compare"; exit 1
-          else
-            url="repos/$REPO/compare/$BEFORE...$AFTER"
-            expected="$(gh api "$url" --jq '.files | length')"
-            # The compare API lists at most 300 files: past that, nothing proves the diff is whole.
-            (( expected < 300 )) || { echo "FAIL  $expected+ files: too large to verify, split the push"; exit 1; }
-            gh api "$url" --jq ".files | $keep" > paths.txt
-          fi
-          gh api -H "$accept" "$url" > diff.txt
-          got="$(grep -c '^diff --git ' diff.txt || true)"
-          [[ "$got" == "$expected" ]] || { echo "FAIL  the diff holds $got file(s), the API reports $expected"; exit 1; }
           python3 - <<'PY'
-          import os, sys
-          entries = [l.strip().casefold() for l in os.environ["PATTERNS"].splitlines()]
+          import json, os, re, sys, unicodedata, urllib.parse, urllib.request
+
+          env = os.environ
+          ZERO_WIDTH = dict.fromkeys(map(ord, "­​‌‍⁠﻿"))
+
+          def fold(text):
+              return unicodedata.normalize("NFKC", text).translate(ZERO_WIDTH).casefold()
+
+          def fail(message):
+              print(f"FAIL  {message}")
+              sys.exit(1)
+
+          def get(path, raw=False):
+              accept = "application/vnd.github.raw" if raw else "application/vnd.github+json"
+              request = urllib.request.Request(f"{env['API']}/{path}", headers={
+                  "Authorization": f"Bearer {env['GH_TOKEN']}", "Accept": accept, "X-GitHub-Api-Version": "2022-11-28"})
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  body = response.read()
+              return body if raw else json.loads(body)
+
+          entries = [fold(line.strip()) for line in env.get("PATTERNS", "").split("\n")]
           entries = [e for e in entries if e and not e.startswith("#")]
           if not entries:
-              sys.exit("FAIL  the secret holds no entry")
-          read = lambda name: open(name, encoding="utf-8", errors="replace").read().splitlines()
-          texts = [(p, p) for p in read("paths.txt")]
-          # Every line a hunk adds. Before a file's first @@ a line is header, never content.
-          label, in_hunk = "", False
-          for line in read("diff.txt"):
-              if line.startswith("diff --git "):
-                  label, in_hunk = line[11:], False
-              elif line.startswith("@@ "):
-                  in_hunk = True
-              elif in_hunk and line.startswith("+"):
-                  texts.append((label, line[1:]))
-          print(f"{len(texts)} path(s) and added line(s) to check")
+              fail("PRIVATE_BOUNDARY_PATTERNS is not set or holds no entry")
+
+          repo = env["REPO"]
+          if env.get("PR"):
+              pull = get(f"repos/{repo}/pulls/{env['PR']}")
+              sha, expected = pull["head"]["sha"], pull["changed_files"]
+              if sha != env["HEAD_SHA"]:
+                  fail("the pull request moved while it was read: the run for its new head decides")
+              files = []
+              for page in range(1, 31):  # the API lists at most 3000 files
+                  batch = get(f"repos/{repo}/pulls/{env['PR']}/files?per_page=100&page={page}")
+                  files += batch
+                  if len(batch) < 100:
+                      break
+          elif re.fullmatch(r"0*", env.get("BEFORE", "")):
+              fail("push without a previous commit to compare")
+          else:
+              sha = env["AFTER"]
+              files = get(f"repos/{repo}/compare/{env['BEFORE']}...{sha}")["files"]
+              expected = len(files)
+              if expected >= 300:  # the compare API lists at most 300 files
+                  fail(f"{expected}+ files: too large to verify, split the push")
+          if len(files) != expected:
+              fail(f"the API listed {len(files)} of {expected} file(s)")
+
+          texts = []
+          for f in files:
+              if f["status"] == "removed":  # the name leaving the tree; a rename's old name is not listed
+                  continue
+              name = f["filename"]
+              texts.append((name, name))
+              patch = f.get("patch")
+              if patch is not None:
+                  # Hunks only, no file headers. Split on \n alone, as git does: \r is content.
+                  texts += [(name, line[1:]) for line in patch.split("\n") if line.startswith("+")]
+              else:
+                  # Binary, or a diff too large for the API: the whole file at the checked commit.
+                  body = get(f"repos/{repo}/contents/{urllib.parse.quote(name)}?ref={sha}", raw=True)
+                  texts.append((name, body.decode("utf-8", "replace")))
+
+          folded = [(name, fold(text)) for name, text in texts]
+          print(f"{len(files)} file(s) at {sha[:12]}: {len(texts)} path(s) and text(s) checked")
           failed = False
           for n, entry in enumerate(entries, 1):
-              where = sorted({label for label, text in texts if entry in text.casefold()})
+              where = sorted({name for name, text in folded if entry in text})
               if where:
                   print(f"FAIL  entry #{n} in: {' | '.join(where)}")
                   failed = True
           if failed:
               sys.exit(1)
-          print(f"PASS  no private name in the added lines or paths ({len(entries)} entries)")
+          print(f"PASS  no private name in the added lines, paths or binaries ({len(entries)} entries)")
           PY
