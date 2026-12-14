@@ -1,9 +1,11 @@
-# Rejects a change whose added lines, resulting paths or binary files contain
-# a name that must stay out of this public tree. The names live only in the
+# Rejects a change whose added lines, resulting paths, binary files, commit
+# messages or pull request title and body contain a name that must stay out
+# of this public tree. The names live only in the
 # PRIVATE_BOUNDARY_PATTERNS secret (one per line, matched as fixed strings
 # after NFKC, zero-width removal and casefold); the log names the file and
 # the entry number, never the text. It fails closed: no secret, a moved pull
-# request head, a file list the API cannot give whole, or any API error.
+# request head, a file or commit list the API cannot give whole, or any API
+# error.
 #
 # pull_request_target runs this file as it is on the base branch, so a pull
 # request cannot change the check. The change is read through the API as
@@ -26,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Added lines, paths and binaries carry no private name
+      - name: Added lines, paths, binaries and messages carry no private name
         env:
           GH_TOKEN: ${{ github.token }}
           PATTERNS: ${{ secrets.PRIVATE_BOUNDARY_PATTERNS }}
@@ -63,30 +65,43 @@ jobs:
           if not entries:
               fail("PRIVATE_BOUNDARY_PATTERNS is not set or holds no entry")
 
+          def pages(path, most):
+              items = []
+              for page in range(1, most // 100 + 2):
+                  batch = get(f"{path}?per_page=100&page={page}")
+                  items += batch
+                  if len(batch) < 100:
+                      break
+              return items
+
           repo = env["REPO"]
+          texts = []
           if env.get("PR"):
               pull = get(f"repos/{repo}/pulls/{env['PR']}")
               sha, expected = pull["head"]["sha"], pull["changed_files"]
               if sha != env["HEAD_SHA"]:
                   fail("the pull request moved while it was read: the run for its new head decides")
-              files = []
-              for page in range(1, 31):  # the API lists at most 3000 files
-                  batch = get(f"repos/{repo}/pulls/{env['PR']}/files?per_page=100&page={page}")
-                  files += batch
-                  if len(batch) < 100:
-                      break
+              files = pages(f"repos/{repo}/pulls/{env['PR']}/files", 3000)  # the API lists at most 3000 files
+              commits = pages(f"repos/{repo}/pulls/{env['PR']}/commits", 250)  # and at most 250 commits
+              if len(commits) != pull["commits"]:
+                  fail(f"the API listed {len(commits)} of {pull['commits']} commit(s)")
+              # A squash merge takes its message from the title and body.
+              texts += [("pull request title", pull["title"] or ""), ("pull request body", pull["body"] or "")]
           elif re.fullmatch(r"0*", env.get("BEFORE", "")):
               fail("push without a previous commit to compare")
           else:
               sha = env["AFTER"]
-              files = get(f"repos/{repo}/compare/{env['BEFORE']}...{sha}")["files"]
+              compare = get(f"repos/{repo}/compare/{env['BEFORE']}...{sha}")
+              files, commits = compare["files"], compare["commits"]
               expected = len(files)
               if expected >= 300:  # the compare API lists at most 300 files
                   fail(f"{expected}+ files: too large to verify, split the push")
+              if len(commits) != compare["total_commits"]:
+                  fail(f"the API listed {len(commits)} of {compare['total_commits']} commit(s): split the push")
           if len(files) != expected:
               fail(f"the API listed {len(files)} of {expected} file(s)")
 
-          texts = []
+          texts += [(f"commit {c['sha'][:12]} message", c["commit"]["message"]) for c in commits]
           for f in files:
               if f["status"] == "removed":  # the name leaving the tree; a rename's old name is not listed
                   continue
@@ -102,7 +117,7 @@ jobs:
                   texts.append((name, body.decode("utf-8", "replace")))
 
           folded = [(name, fold(text)) for name, text in texts]
-          print(f"{len(files)} file(s) at {sha[:12]}: {len(texts)} path(s) and text(s) checked")
+          print(f"{len(files)} file(s) and {len(commits)} commit(s) at {sha[:12]}: {len(texts)} text(s) checked")
           failed = False
           for n, entry in enumerate(entries, 1):
               where = sorted({name for name, text in folded if entry in text})
@@ -111,5 +126,5 @@ jobs:
                   failed = True
           if failed:
               sys.exit(1)
-          print(f"PASS  no private name in the added lines, paths or binaries ({len(entries)} entries)")
+          print(f"PASS  no private name in the added lines, paths, binaries or messages ({len(entries)} entries)")
           PY
