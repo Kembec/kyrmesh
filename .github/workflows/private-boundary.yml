@@ -5,9 +5,11 @@
 # commit or a rebase would keep it in the history. The names live only in the
 # PRIVATE_BOUNDARY_PATTERNS secret (one per line, matched as fixed strings
 # after NFKD, removal of marks and invisible characters, and casefold); the
-# log names where and the entry number, never the text. Another file under
-# .github/ that names this check fails too, so a pull request cannot bring a
-# job that answers for it. It fails closed: no secret, a moved
+# log never holds the text, and says where and which entry only for a push or
+# a pull request by a member or collaborator: anyone else learns only that it
+# failed, so the check is not a way to test guesses. Another workflow that
+# names this check fails too, so a pull request cannot bring a job that
+# answers for it. It fails closed: no secret, a moved
 # pull request head, a file or commit list the API cannot give whole, or any
 # API error.
 name: Private boundary
@@ -82,7 +84,7 @@ jobs:
               fail("PRIVATE_BOUNDARY_PATTERNS is not set or holds no entry")
 
           repo, pr = env["REPO"], env.get("PR")
-          texts = []
+          texts, detailed = [], True
           if pr:
               pull = get(f"repos/{repo}/pulls/{pr}")
               if pull["head"]["sha"] != env["HEAD_SHA"]:
@@ -92,6 +94,7 @@ jobs:
                   fail(f"the API listed {len(commits)} of {pull['commits']} commit(s): split the pull request")
               # A merge commit names the fork owner and branch; a squash merge takes the title, the body
               # and the pull request author as commit author.
+              detailed = pull["author_association"] in ("OWNER", "MEMBER", "COLLABORATOR")
               login = pull["user"]["login"]
               account = get(f"users/{urllib.parse.quote(login)}")
               texts += [("pull request branch", pull["head"]["label"]),
@@ -128,7 +131,7 @@ jobs:
                       # Binary, or a diff too large for the API: the whole file as that commit left it.
                       added = [(name, decode(get(f"repos/{repo}/contents/{urllib.parse.quote(path)}?ref={sha}", raw=True)))]
                   texts += added
-                  if path.startswith(".github/") and path != SELF and any(GATE in fold(t) for _, t in added + [(name, path)]):
+                  if path.startswith(".github/workflows/") and path != SELF and any(GATE in fold(t) for _, t in added + [(name, path)]):
                       workflow_hits.append(name)
 
           if pr:
@@ -142,10 +145,11 @@ jobs:
           failed = False
           for n, entry in enumerate(entries, 1):
               where = sorted({name for name, text in folded if entry in text})
-              if where:
+              if where and detailed:
                   print(f"FAIL  entry #{n} in: {' | '.join(where)}")
-                  failed = True
+              failed = failed or bool(where)
           if failed:
-              sys.exit(1)
-          print(f"PASS  no private name in any commit, path, binary or message ({len(entries)} entries)")
+              fail("a name kept out of this tree is in the change" + ("" if detailed else
+                   "; where is shown only to members, who can check it locally with the private list"))
+          print("PASS  no private name in any commit, path, binary or message" + (f" ({len(entries)} entries)" if detailed else ""))
           PY
