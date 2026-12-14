@@ -139,7 +139,8 @@ jobs:
               if (again["head"]["sha"], again["title"], again["body"]) != (env["HEAD_SHA"], pull["title"], pull["body"]):
                   fail("the pull request changed while it was read: the run for its new state decides")
           if workflow_hits:
-              fail(f"{' | '.join(sorted(set(workflow_hits)))} name(s) the {GATE} check: only {SELF} may")
+              which = f"{' | '.join(sorted(set(workflow_hits)))} name(s)" if detailed else "another workflow names"
+              fail(f"{which} the {GATE} check: only {SELF} may")
           folded = [(name, fold(text)) for name, text in texts]
           print(f"{len(commits)} commit(s), {paths} changed path(s), {len(texts)} text(s) checked")
           failed = False
