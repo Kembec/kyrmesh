@@ -1,11 +1,13 @@
 # Rejects a change that brings a name that must stay out of this public tree:
 # in a line any of its commits adds, a path, a binary, a commit message or
-# author, the pull request branch, title or body. Every commit is read on its
+# author, the pull request branch, author, title or body. Every commit is read on its
 # own, so a name added and removed again inside the change also fails: a merge
 # commit or a rebase would keep it in the history. The names live only in the
 # PRIVATE_BOUNDARY_PATTERNS secret (one per line, matched as fixed strings
-# after NFKD, accent and zero-width removal and casefold); the log names where
-# and the entry number, never the text. It fails closed: no secret, a moved
+# after NFKD, removal of marks and invisible characters, and casefold); the
+# log names where and the entry number, never the text. Another file under
+# .github/ that names this check fails too, so a pull request cannot bring a
+# job that answers for it. It fails closed: no secret, a moved
 # pull request head, a file or commit list the API cannot give whole, or any
 # API error.
 name: Private boundary
@@ -22,7 +24,7 @@ permissions:
   pull-requests: read
 
 jobs:
-  boundary:
+  private-boundary:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -41,11 +43,11 @@ jobs:
           import json, os, re, sys, unicodedata, urllib.parse, urllib.request
 
           env = os.environ
-          ZERO_WIDTH = dict.fromkeys(map(ord, "\u00ad\u200b\u200c\u200d\u2060\ufeff"))
+          GATE, SELF = "private-boundary", ".github/workflows/private-boundary.yml"
 
-          def fold(text):
-              text = unicodedata.normalize("NFKD", text).translate(ZERO_WIDTH)
-              return "".join(c for c in text if not unicodedata.combining(c)).casefold()
+          def fold(text):  # marks (accents, joiners, variation selectors) and format characters go
+              text = unicodedata.normalize("NFKD", text)
+              return "".join(c for c in text if unicodedata.category(c) not in ("Mn", "Me", "Cf")).casefold()
 
           def fail(message):
               print(f"FAIL  {message}")
@@ -88,8 +90,12 @@ jobs:
               commits = pages(f"repos/{repo}/pulls/{pr}/commits", 100, 300)  # the API lists at most 250
               if len(commits) != pull["commits"]:
                   fail(f"the API listed {len(commits)} of {pull['commits']} commit(s): split the pull request")
-              # A merge commit names the branch; a squash merge takes the title and body.
-              texts += [("pull request branch", pull["head"]["ref"]),
+              # A merge commit names the fork owner and branch; a squash merge takes the title, the body
+              # and the pull request author as commit author.
+              login = pull["user"]["login"]
+              account = get(f"users/{urllib.parse.quote(login)}")
+              texts += [("pull request branch", pull["head"]["label"]),
+                        ("pull request author", f"{login} {account.get('name') or ''} {account.get('email') or ''}"),
                         ("pull request title", pull["title"] or ""), ("pull request body", pull["body"] or "")]
           elif re.fullmatch(r"0*", env.get("BEFORE", "")):
               fail("push without a previous commit to compare")
@@ -101,27 +107,36 @@ jobs:
           if not commits:
               fail("no commit to check")
 
-          paths = 0
+          paths, workflow_hits = 0, []
           for c in commits:
               sha, meta = c["sha"], c["commit"]
               people = " ".join(f"{meta[r]['name']} <{meta[r]['email']}>" for r in ("author", "committer"))
               texts += [(f"commit {sha[:12]} message", meta["message"]), (f"commit {sha[:12]} author", people)]
-              for f in pages(f"repos/{repo}/commits/{sha}", 300, 3000, "files"):  # the API lists at most 3000
+              for i, f in enumerate(pages(f"repos/{repo}/commits/{sha}", 300, 3000, "files"), 1):  # at most 3000
                   if f["status"] == "removed":  # the name leaving the tree; a rename's old name is not listed
                       continue
-                  name = f["filename"]
+                  path = f["filename"]
+                  # A path that holds a name is logged by its place, not by its text.
+                  name = f"commit {sha[:12]} file {i}" if any(e in fold(path) for e in entries) else path
                   paths += 1
-                  texts.append((name, name))
+                  texts.append((name, path))
                   patch = f.get("patch")
                   if patch is not None:
                       # Hunks only, no file headers. Split on \n alone, as git does: \r is content.
-                      texts += [(name, line[1:]) for line in patch.split("\n") if line.startswith("+")]
+                      added = [(name, line[1:]) for line in patch.split("\n") if line.startswith("+")]
                   else:
                       # Binary, or a diff too large for the API: the whole file as that commit left it.
-                      texts.append((name, decode(get(f"repos/{repo}/contents/{urllib.parse.quote(name)}?ref={sha}", raw=True))))
+                      added = [(name, decode(get(f"repos/{repo}/contents/{urllib.parse.quote(path)}?ref={sha}", raw=True)))]
+                  texts += added
+                  if path.startswith(".github/") and path != SELF and any(GATE in fold(t) for _, t in added + [(name, path)]):
+                      workflow_hits.append(name)
 
-          if pr and get(f"repos/{repo}/pulls/{pr}")["head"]["sha"] != env["HEAD_SHA"]:
-              fail("the pull request moved while it was read: the run for its new head decides")
+          if pr:
+              again = get(f"repos/{repo}/pulls/{pr}")
+              if (again["head"]["sha"], again["title"], again["body"]) != (env["HEAD_SHA"], pull["title"], pull["body"]):
+                  fail("the pull request changed while it was read: the run for its new state decides")
+          if workflow_hits:
+              fail(f"{' | '.join(sorted(set(workflow_hits)))} name(s) the {GATE} check: only {SELF} may")
           folded = [(name, fold(text)) for name, text in texts]
           print(f"{len(commits)} commit(s), {paths} changed path(s), {len(texts)} text(s) checked")
           failed = False
