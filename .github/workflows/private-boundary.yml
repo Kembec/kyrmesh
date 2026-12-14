@@ -1,0 +1,156 @@
+# Rejects a change that brings a name that must stay out of this public tree:
+# in a line any of its commits adds, a path, a binary, a commit message or
+# author, the pull request branch, author, title or body. Every commit is read on its
+# own, so a name added and removed again inside the change also fails: a merge
+# commit or a rebase would keep it in the history. The names live only in the
+# PRIVATE_BOUNDARY_PATTERNS secret (one per line, matched as fixed strings
+# after NFKD, removal of marks and invisible characters, and casefold); the
+# log never holds the text, and says where and which entry only for a push or
+# a pull request by a member or collaborator: anyone else learns only that it
+# failed, so the check is not a way to test guesses. Another workflow that
+# names this check fails too, so a pull request cannot bring a job that
+# answers for it. It fails closed: no secret, a moved
+# pull request head, a file or commit list the API cannot give whole, or any
+# API error.
+name: Private boundary
+
+on:
+  pull_request_target:
+    branches: [kyrmesh]
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [kyrmesh]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  private-boundary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: No commit, path, binary or message carries a private name
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATTERNS: ${{ secrets.PRIVATE_BOUNDARY_PATTERNS }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          API: ${{ github.api_url }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys, unicodedata, urllib.parse, urllib.request
+
+          env = os.environ
+          GATE, SELF = "private-boundary", ".github/workflows/private-boundary.yml"
+
+          def fold(text):  # marks (accents, joiners, variation selectors) and format characters go
+              text = unicodedata.normalize("NFKD", text)
+              return "".join(c for c in text if unicodedata.category(c) not in ("Mn", "Me", "Cf")).casefold()
+
+          def fail(message):
+              print(f"FAIL  {message}")
+              sys.exit(1)
+
+          def get(path, raw=False):
+              accept = "application/vnd.github.raw" if raw else "application/vnd.github+json"
+              request = urllib.request.Request(f"{env['API']}/{path}", headers={
+                  "Authorization": f"Bearer {env['GH_TOKEN']}", "Accept": accept, "X-GitHub-Api-Version": "2022-11-28"})
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  body = response.read()
+              return body if raw else json.loads(body)
+
+          def pages(path, size, most, key=None):
+              items = []
+              for page in range(1, most // size + 1):
+                  batch = get(f"{path}?per_page={size}&page={page}")
+                  batch = batch[key] if key else batch
+                  items += batch
+                  if len(batch) < size:
+                      return items
+              fail(f"{path}: {most} or more entries, too large to verify")
+
+          def decode(body):
+              if body[:2] in (b"\xff\xfe", b"\xfe\xff"):
+                  return body.decode("utf-16", "replace")
+              return body.decode("utf-8", "replace")
+
+          entries = [fold(line.strip()) for line in env.get("PATTERNS", "").split("\n")]
+          entries = [e for e in entries if e and not e.startswith("#")]
+          if not entries:
+              fail("PRIVATE_BOUNDARY_PATTERNS is not set or holds no entry")
+
+          repo, pr = env["REPO"], env.get("PR")
+          texts, detailed = [], True
+          if pr:
+              pull = get(f"repos/{repo}/pulls/{pr}")
+              if pull["head"]["sha"] != env["HEAD_SHA"]:
+                  fail("the pull request moved while it was read: the run for its new head decides")
+              commits = pages(f"repos/{repo}/pulls/{pr}/commits", 100, 300)  # the API lists at most 250
+              if len(commits) != pull["commits"]:
+                  fail(f"the API listed {len(commits)} of {pull['commits']} commit(s): split the pull request")
+              # A merge commit names the fork owner and branch; a squash merge takes the title, the body
+              # and the pull request author as commit author.
+              detailed = pull["author_association"] in ("OWNER", "MEMBER", "COLLABORATOR")
+              login = pull["user"]["login"]
+              account = get(f"users/{urllib.parse.quote(login)}")
+              texts += [("pull request branch", pull["head"]["label"]),
+                        ("pull request author", f"{login} {account.get('name') or ''} {account.get('email') or ''}"),
+                        ("pull request title", pull["title"] or ""), ("pull request body", pull["body"] or "")]
+          elif re.fullmatch(r"0*", env.get("BEFORE", "")):
+              fail("push without a previous commit to compare")
+          else:
+              compare = get(f"repos/{repo}/compare/{env['BEFORE']}...{env['AFTER']}")
+              commits = compare["commits"]
+              if len(commits) != compare["total_commits"]:
+                  fail(f"the API listed {len(commits)} of {compare['total_commits']} commit(s): split the push")
+          if not commits:
+              fail("no commit to check")
+
+          paths, workflow_hits = 0, []
+          for c in commits:
+              sha, meta = c["sha"], c["commit"]
+              people = " ".join(f"{meta[r]['name']} <{meta[r]['email']}>" for r in ("author", "committer"))
+              texts += [(f"commit {sha[:12]} message", meta["message"]), (f"commit {sha[:12]} author", people)]
+              for i, f in enumerate(pages(f"repos/{repo}/commits/{sha}", 300, 3000, "files"), 1):  # at most 3000
+                  if f["status"] == "removed":  # the name leaving the tree; a rename's old name is not listed
+                      continue
+                  path = f["filename"]
+                  # A path that holds a name is logged by its place, not by its text.
+                  name = f"commit {sha[:12]} file {i}" if any(e in fold(path) for e in entries) else path
+                  paths += 1
+                  texts.append((name, path))
+                  patch = f.get("patch")
+                  if patch is not None:
+                      # Hunks only, no file headers. Split on \n alone, as git does: \r is content.
+                      added = [(name, line[1:]) for line in patch.split("\n") if line.startswith("+")]
+                  else:
+                      # Binary, or a diff too large for the API: the whole file as that commit left it.
+                      added = [(name, decode(get(f"repos/{repo}/contents/{urllib.parse.quote(path)}?ref={sha}", raw=True)))]
+                  texts += added
+                  if path.startswith(".github/workflows/") and path != SELF and any(GATE in fold(t) for _, t in added + [(name, path)]):
+                      workflow_hits.append(name)
+
+          if pr:
+              again = get(f"repos/{repo}/pulls/{pr}")
+              if (again["head"]["sha"], again["title"], again["body"]) != (env["HEAD_SHA"], pull["title"], pull["body"]):
+                  fail("the pull request changed while it was read: the run for its new state decides")
+          if workflow_hits:
+              which = f"{' | '.join(sorted(set(workflow_hits)))} name(s)" if detailed else "another workflow names"
+              fail(f"{which} the {GATE} check: only {SELF} may")
+          folded = [(name, fold(text)) for name, text in texts]
+          print(f"{len(commits)} commit(s), {paths} changed path(s), {len(texts)} text(s) checked")
+          failed = False
+          for n, entry in enumerate(entries, 1):
+              where = sorted({name for name, text in folded if entry in text})
+              if where and detailed:
+                  print(f"FAIL  entry #{n} in: {' | '.join(where)}")
+              failed = failed or bool(where)
+          if failed:
+              fail("a name kept out of this tree is in the change" + ("" if detailed else
+                   "; where is shown only to members, who can check it locally with the private list"))
+          print("PASS  no private name in any commit, path, binary or message" + (f" ({len(entries)} entries)" if detailed else ""))
+          PY
